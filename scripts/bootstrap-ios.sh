@@ -1,21 +1,41 @@
 #!/usr/bin/env bash
-# bootstrap-ios.sh - Add Capacitor + iOS to a Primitive app.
+# bootstrap-ios.sh - Turn a Primitive app into an iOS app via Capacitor.
 # Idempotent: safe to re-run. Detects existing state and skips completed steps.
 #
+# What it does:
+#   1. Installs Capacitor deps
+#   2. Writes capacitor.config.ts
+#   3. Builds web assets + scaffolds ios/ project
+#   4. Adds convenience scripts to package.json
+#   5. Configures Primitive backend auth for mobile (OTP, CORS)
+#   6. Guides you through PrimitiveLogin component changes
+#
 # Usage:
-#   bash bootstrap-ios.sh              # interactive prompts
-#   APP_ID=com.foo.bar APP_NAME=Foo bash bootstrap-ios.sh  # non-interactive
+#   bash bootstrap-ios.sh                                     # interactive
+#   APP_ID=com.foo.bar APP_NAME=Foo bash bootstrap-ios.sh     # non-interactive
+#   APP_ID=com.foo.bar APP_NAME=Foo MOBILE_ONLY=1 bash bootstrap-ios.sh  # disable non-mobile auth
 
 set -euo pipefail
 
 say()  { printf "\033[1;34m==>\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[!]\033[0m %s\n" "$*"; }
 die()  { printf "\033[1;31m[x]\033[0m %s\n" "$*" >&2; exit 1; }
+ask()  { local ans; read -rp $'\033[1;34m==>\033[0m '"$1"' [Y/n] ' ans; [[ -z "$ans" || "$ans" =~ ^[Yy] ]]; }
 
 # --- preflight ---------------------------------------------------------------
 [[ -f package.json ]] || die "Run this from the root of a Primitive app (no package.json found)."
 command -v pnpm >/dev/null || die "pnpm is required."
 command -v npx  >/dev/null || die "npx is required."
+
+# Check primitive CLI is available and authenticated
+if ! npx primitive-admin whoami --json >/dev/null 2>&1; then
+  warn "Not logged in to Primitive CLI."
+  say "Run: npx primitive-admin login"
+  say "Then re-run this script."
+  die "primitive-admin login required for auth configuration."
+fi
+
+MOBILE_ONLY="${MOBILE_ONLY:-}"
 
 # --- prompts -----------------------------------------------------------------
 APP_ID="${APP_ID:-}"
@@ -27,6 +47,10 @@ if [[ -z "$APP_NAME" ]]; then
   read -rp "App display name: " APP_NAME
 fi
 [[ "$APP_ID" =~ ^[a-z0-9.-]+\.[a-z0-9.-]+$ ]] || die "Invalid appId: $APP_ID"
+
+# =============================================================================
+# PHASE A: Capacitor setup
+# =============================================================================
 
 # --- step 1: capacitor deps --------------------------------------------------
 if [[ ! -d node_modules/@capacitor/core ]]; then
@@ -73,7 +97,52 @@ else
   npx cap sync ios
 fi
 
-# --- step 4: package.json scripts --------------------------------------------
+# --- step 4: app icon ---------------------------------------------------------
+ICON_DEST="ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
+APP_ICON="${APP_ICON:-}"
+
+if [[ -z "$APP_ICON" ]]; then
+  say "App icon (1024x1024 PNG, no transparency/alpha channel)."
+  say "Drag the file into this terminal or type the path."
+  read -rp $'\033[1;34m==>\033[0m '"Path to app icon (or Enter to skip): " APP_ICON
+fi
+
+if [[ -n "$APP_ICON" ]]; then
+  # Strip surrounding quotes (from drag-and-drop)
+  APP_ICON="${APP_ICON%\"}"
+  APP_ICON="${APP_ICON#\"}"
+  APP_ICON="${APP_ICON%\'}"
+  APP_ICON="${APP_ICON#\'}"
+
+  [[ -f "$APP_ICON" ]] || die "Icon file not found: $APP_ICON"
+
+  # Validate PNG
+  icon_fmt=$(sips -g format "$APP_ICON" 2>/dev/null | awk '/format:/{print $2}')
+  [[ "$icon_fmt" == "png" ]] || die "Icon must be PNG (got: $icon_fmt)"
+
+  # Validate 1024x1024
+  icon_w=$(sips -g pixelWidth "$APP_ICON" 2>/dev/null | awk '/pixelWidth:/{print $2}')
+  icon_h=$(sips -g pixelHeight "$APP_ICON" 2>/dev/null | awk '/pixelHeight:/{print $2}')
+  [[ "$icon_w" == "1024" && "$icon_h" == "1024" ]] || die "Icon must be 1024x1024 (got: ${icon_w}x${icon_h})"
+
+  # Check alpha channel
+  icon_alpha=$(sips -g hasAlpha "$APP_ICON" 2>/dev/null | awk '/hasAlpha:/{print $2}')
+  if [[ "$icon_alpha" == "yes" ]]; then
+    warn "Icon has an alpha channel. App Store will reject this."
+    read -rp $'\033[1;34m==>\033[0m '"Remove alpha channel automatically? [Y/n] " rm_alpha
+    if [[ -z "$rm_alpha" || "$rm_alpha" =~ ^[Yy] ]]; then
+      sips -s hasAlpha false "$APP_ICON" --out "$APP_ICON" >/dev/null 2>&1
+      say "Alpha channel removed"
+    fi
+  fi
+
+  cp "$APP_ICON" "$ICON_DEST"
+  say "App icon installed"
+else
+  warn "Skipping app icon — remember to replace it before App Store submission."
+fi
+
+# --- step 5: package.json scripts --------------------------------------------
 if ! grep -q '"cap:sync:ios"' package.json; then
   say "Adding cap scripts to package.json"
   node -e '
@@ -89,10 +158,140 @@ else
   say "cap scripts already in package.json - skipping"
 fi
 
-say "Done. Next steps:"
-cat <<'EOF'
-  1. Replace ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png with your 1024x1024 icon
-  2. Set email-auth-method="one_time_code" on <PrimitiveLogin>
-  3. Register Bundle ID at developer.apple.com
-  4. Run: pnpm ios
-EOF
+# =============================================================================
+# PHASE B: Primitive backend auth configuration
+# =============================================================================
+
+say "Configuring Primitive backend for mobile auth..."
+
+# Fetch current app settings
+APP_JSON=$(npx primitive-admin apps get --json 2>/dev/null) || die "Failed to fetch app settings. Is primitive-admin configured for this app?"
+
+otp_enabled=$(echo "$APP_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.settings.otpEnabled === true)')
+google_enabled=$(echo "$APP_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.settings.googleOAuthEnabled === true)')
+passkey_enabled=$(echo "$APP_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.settings.passkeyEnabled === true)')
+cors_origins=$(echo "$APP_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log((d.settings.corsAllowedOrigins||[]).join(","))')
+cors_mode=$(echo "$APP_JSON" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.settings.corsMode||"universal")')
+
+# --- step 5: enable OTP auth -------------------------------------------------
+if [[ "$otp_enabled" != "true" ]]; then
+  say "Enabling OTP (email code) authentication"
+  npx primitive-admin apps update --otp true
+else
+  say "OTP auth already enabled - skipping"
+fi
+
+# --- step 6: CORS origin for Capacitor ---------------------------------------
+CAP_ORIGIN="capacitor://localhost"
+if [[ "$cors_origins" != *"$CAP_ORIGIN"* ]]; then
+  say "Adding $CAP_ORIGIN to CORS allowed origins"
+  if [[ -n "$cors_origins" ]]; then
+    new_origins="${cors_origins},${CAP_ORIGIN}"
+  else
+    new_origins="$CAP_ORIGIN"
+  fi
+  # If CORS mode is universal, switch to custom so the origins list is used
+  if [[ "$cors_mode" == "universal" ]]; then
+    npx primitive-admin apps update --cors-mode custom --cors-origins "$new_origins" --cors-credentials true
+  else
+    npx primitive-admin apps update --cors-origins "$new_origins" --cors-credentials true
+  fi
+else
+  say "CORS already includes $CAP_ORIGIN - skipping"
+fi
+
+# --- step 7: handle Google OAuth + passkeys -----------------------------------
+if [[ -n "$MOBILE_ONLY" ]]; then
+  # Mobile-only mode: disable non-mobile auth methods
+  say "MOBILE_ONLY mode: disabling Google OAuth and passkeys"
+  npx primitive-admin apps update --google-oauth false --passkey false --magic-link false
+else
+  # Default: warn but don't disable (web users still need them)
+  if [[ "$google_enabled" == "true" ]]; then
+    warn "Google OAuth is enabled on this app."
+    warn "Google Sign-In does NOT work inside Capacitor's WKWebView."
+    warn "Your PrimitiveLogin component should hide Google sign-in when"
+    warn "running in Capacitor. See step 6 output below."
+  fi
+  if [[ "$passkey_enabled" == "true" ]]; then
+    warn "Passkeys are enabled. WebAuthn support in WKWebView is limited."
+    warn "Consider hiding the passkey option on mobile."
+  fi
+fi
+
+# =============================================================================
+# PHASE C: Source code guidance
+# =============================================================================
+
+say "Capacitor + Primitive backend configured!"
+echo ""
+
+# Check if PrimitiveLogin uses magic_link and needs updating
+if grep -rq 'emailAuthMethod="magic_link"\|emailAuthMethod='\''magic_link'\''' src/ 2>/dev/null; then
+  warn "Found emailAuthMethod=\"magic_link\" in your source code."
+  warn "Magic links open in Safari, not your app — they won't work on iOS."
+  echo ""
+  say "Source code changes needed for iOS auth compatibility."
+  say "If you use Claude Code, run: /ios-adapt"
+  say "  (skill available at: .claude/commands/ios-adapt.md)"
+  say "Otherwise, manually update PrimitiveLogin to use OTP on mobile:"
+  cat <<'CODEEOF'
+     import { Capacitor } from '@capacitor/core';
+     const isNative = Capacitor.isNativePlatform();
+
+     <PrimitiveLogin :emailAuthMethod="isNative ? 'one_time_code' : 'magic_link'" ... >
+CODEEOF
+fi
+
+# =============================================================================
+# PHASE D: Optional simulator test
+# =============================================================================
+
+TEST_SIM="${TEST_SIM:-}"
+if [[ -z "$TEST_SIM" ]]; then
+  echo ""
+  read -rp $'\033[1;34m==>\033[0m '"Test on the iOS Simulator now? [Y/n] " TEST_SIM
+fi
+
+if [[ -z "$TEST_SIM" || "$TEST_SIM" =~ ^[Yy] ]]; then
+  say "Building for iOS Simulator..."
+  cd ios/App
+  xcodebuild \
+    -project App.xcodeproj \
+    -target App \
+    -configuration Debug \
+    -sdk iphonesimulator \
+    -arch arm64 \
+    build \
+    CODE_SIGNING_ALLOWED=NO \
+    2>&1 | tail -5
+  cd ../..
+
+  if [[ -d ios/App/build/Debug-iphonesimulator/App.app ]]; then
+    say "Build succeeded! Launching simulator..."
+
+    # Pick a simulator — prefer one matching the installed SDK
+    SIM_NAME=$(xcrun simctl list devices available 2>/dev/null | grep -oE 'iPhone [^(]+' | head -1 | sed 's/ *$//')
+    if [[ -z "$SIM_NAME" ]]; then
+      warn "No iOS Simulator found. Open Xcode > Settings > Components to install one."
+    else
+      xcrun simctl boot "$SIM_NAME" 2>/dev/null || true  # may already be booted
+      open -a Simulator
+      sleep 3
+      xcrun simctl install booted ios/App/build/Debug-iphonesimulator/App.app
+      xcrun simctl launch booted "$APP_ID"
+      say "App launched on $SIM_NAME!"
+    fi
+  else
+    warn "Build may have failed — check the xcodebuild output above."
+  fi
+fi
+
+echo ""
+say "Bootstrap complete!"
+echo ""
+say "Next steps:"
+echo "  For device testing or TestFlight distribution:"
+echo "    bash scripts/ios-deploy.sh              # interactive walkthrough"
+echo "    bash scripts/ios-deploy.sh --device      # build + install on device"
+echo "    bash scripts/ios-deploy.sh --archive     # archive for TestFlight"
