@@ -3,12 +3,15 @@
 # Idempotent: safe to re-run. Detects existing state and skips completed steps.
 #
 # What it does:
+#   0. Upgrades stale Primitive deps + fixes .env.production placeholder URLs
 #   1. Installs Capacitor deps
 #   2. Writes capacitor.config.ts
 #   3. Builds web assets + scaffolds ios/ project
-#   4. Adds convenience scripts to package.json
-#   5. Configures Primitive backend auth for mobile (OTP, CORS)
-#   6. Guides you through PrimitiveLogin component changes
+#   4. Prompts for app icon
+#   5. Adds convenience scripts to package.json
+#   6. Configures Primitive backend auth for mobile (OTP, CORS)
+#   7. Guides you through PrimitiveLogin component changes (or run /ios-adapt)
+#   8. Optionally tests on iOS Simulator
 #
 # Usage:
 #   bash bootstrap-ios.sh                                     # interactive
@@ -49,7 +52,34 @@ fi
 [[ "$APP_ID" =~ ^[a-z0-9.-]+\.[a-z0-9.-]+$ ]] || die "Invalid appId: $APP_ID"
 
 # =============================================================================
-# PHASE A: Capacitor setup
+# PHASE A: Pre-flight fixes for fresh Primitive apps
+# =============================================================================
+
+# --- step 0a: upgrade Primitive deps -----------------------------------------
+# The template ships stale js-bao/js-bao-wss-client versions that are
+# incompatible (wss-client imports symbols that don't exist in the old js-bao).
+say "Ensuring Primitive dependencies are up to date..."
+pnpm update js-bao js-bao-wss-client primitive-app primitive-admin --latest 2>/dev/null || true
+
+# --- step 0b: fix .env.production placeholder URLs ---------------------------
+# The template ships .env.production with literal "[YOUR PRODUCTION URL]"
+# placeholders. These crash the app at runtime when `new URL()` is called.
+# For iOS development, we replace them with localhost until a real domain is set.
+if [[ -f .env.production ]] && grep -q '\[YOUR PRODUCTION URL\]' .env.production; then
+  say "Fixing placeholder URLs in .env.production"
+  # Read the dev .env base URL to use as fallback
+  DEV_BASE_URL=$(grep '^VITE_BASE_URL=' .env 2>/dev/null | cut -d= -f2 || echo "http://localhost:5173")
+  DEV_OAUTH_URI=$(grep '^VITE_OAUTH_REDIRECT_URI=' .env 2>/dev/null | cut -d= -f2 || echo "http://localhost:5173/oauth/callback")
+  sed -i '' "s|https://\[YOUR PRODUCTION URL\]/oauth/callback|${DEV_OAUTH_URI}|g" .env.production
+  sed -i '' "s|https://\[YOUR PRODUCTION URL\]|${DEV_BASE_URL}|g" .env.production
+  # Disable auth proxy since there's no production proxy deployed yet
+  sed -i '' 's|VITE_ENABLE_AUTH_PROXY="true"|VITE_ENABLE_AUTH_PROXY="false"|g' .env.production
+  warn "Replaced placeholder URLs in .env.production with dev values."
+  warn "Update these when you deploy to a real domain."
+fi
+
+# =============================================================================
+# PHASE B: Capacitor setup
 # =============================================================================
 
 # --- step 1: capacitor deps --------------------------------------------------
@@ -101,13 +131,14 @@ fi
 ICON_DEST="ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png"
 APP_ICON="${APP_ICON:-}"
 
-if [[ -z "$APP_ICON" ]]; then
+if [[ -z "$APP_ICON" && "$APP_ICON" != "skip" ]]; then
   say "App icon (1024x1024 PNG, no transparency/alpha channel)."
-  say "Drag the file into this terminal or type the path."
-  read -rp $'\033[1;34m==>\033[0m '"Path to app icon (or Enter to skip): " APP_ICON
+  echo "  Drag the file into this terminal or type the path."
+  echo "  Press Enter to skip (a default Capacitor icon will be used)."
+  read -rp $'\033[1;34m==>\033[0m '"Icon path: " APP_ICON
 fi
 
-if [[ -n "$APP_ICON" ]]; then
+if [[ -n "$APP_ICON" && "$APP_ICON" != "skip" ]]; then
   # Strip surrounding quotes (from drag-and-drop)
   APP_ICON="${APP_ICON%\"}"
   APP_ICON="${APP_ICON#\"}"
